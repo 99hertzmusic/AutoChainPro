@@ -4,6 +4,7 @@
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
 #include "LicenceTests.h"
+#include "Promo3D.h"
 #include <cmath>
 
 struct FakePlayHead : juce::AudioPlayHead
@@ -104,9 +105,59 @@ static Result run (int mode, int shape, float extraSeconds = 0.0f, bool printSte
     return { juce::Decibels::gainToDecibels (hf, -150.0f), juce::Decibels::gainToDecibels (minRms / juce::jmax (1e-9f, maxRms), -150.0f), p.sidechainIsSelf.load() };
 }
 
+// ── 3D promo take (Blender): the page demo's storyboard, every change a real press or dial turn ──
+//   AutoChainProTest promo3d <outdir> <pad.wav> <kick.wav> <bpm>
+// Pad + kick with DEPTH at 0; AUTO fits the duck to the kick; DEPTH turned up, the pad pumps; two bars of tail.
+static int promo3dTake (char** argv)
+{
+    using P = AutoChainProAudioProcessor;
+    const juce::File od { juce::String (argv[2]) };
+    double rate = 48000.0, krate = 48000.0;
+    auto pad = promo3d::load (juce::File (juce::String (argv[3])), rate);
+    auto kick = promo3d::load (juce::File (juce::String (argv[4])), krate);
+    const double bpm = juce::String (argv[5]).getDoubleValue();
+    if (pad.getNumSamples() == 0 || kick.getNumSamples() == 0 || rate != krate) return 1;
+    const double bar = 240.0 / bpm;
+    const double autoAt = 2.0 * bar - 0.02, depthAt = 3.5 * bar, stopAt = 7.0 * bar, seconds = 9.0 * bar;
+    const int len = (int) std::ceil ((seconds + 1.0) * rate);
+    auto padL = promo3d::loopTo (pad, len), kickL = promo3d::loopTo (kick, len);
+    juce::AudioBuffer<float> input (4, len);
+    for (int c = 0; c < 2; ++c) { input.copyFrom (c, 0, padL, c, 0, len); input.copyFrom (c + 2, 0, kickL, c, 0, len); }
+
+    P p;
+    { hz::LicenceInfo li; li.kind = hz::LicenceInfo::pro; p.setLicenceInfo (li); }
+    { auto L = p.getBusesLayout(); L.inputBuses.getReference (1) = juce::AudioChannelSet::stereo(); p.setBusesLayout (L); }
+    promo3d::Head head; head.bpm = bpm;
+    p.setPlayHead (&head);
+    p.setRateAndBufferSizeDetails (rate, 256);
+    setParam (p, "trigger", (float) P::kick);
+    setParam (p, "shape", (float) P::classic);
+    setParam (p, "mix", 0.0f);
+    p.prepareToPlay (rate, 256);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    auto* e = dynamic_cast<AutoChainProAudioProcessorEditor*> (ed.get());
+
+    promo3d::Job job;
+    job.proc = &p; job.editor = ed.get(); job.input = &input; job.post = &kickL; job.sr = rate; job.block = 256; job.bpm = bpm;
+    job.seconds = seconds; job.stopAt = stopAt;
+    job.accent = juce::Colour (0xff4fb2ff);
+    job.outDir = od;
+    job.tick = [e] { e->timerCallback(); };
+    auto* autoKey = promo3d::find (*ed, "AUTO");
+    auto* depth = promo3d::findKnob (*ed, p, "mix");
+    if (autoKey == nullptr || depth == nullptr) { std::printf ("promo3d: AUTO / DEPTH not found\n"); return 1; }
+    job.events.push_back ({ 0.0, nullptr, 0, 0, "A pad and a kick. DEPTH at 0." });
+    job.events.push_back ({ autoAt, autoKey, 0, 0, "AUTO fits the duck to your kick.",
+                            [&] { std::printf ("shape after AUTO: %.0f (draw = %d)\n", p.apvts.getRawParameterValue ("shape")->load(), (int) P::draw); } });
+    job.events.push_back ({ depthAt, depth, 100.0, 0.9, "DEPTH up. The pad pumps around it." });
+    job.atBlock = [&] (juce::int64 pos) { head.ppq = (double) pos / rate * bpm / 60.0; head.samples = pos; };
+    return promo3d::run (job) ? 0 : 1;
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 5 && juce::String (argv[1]) == "promo3d") return promo3dTake (argv);
     const juce::File outDir (argc > 1 ? juce::String (argv[1]) : juce::File::getCurrentWorkingDirectory().getFullPathName());
     outDir.createDirectory();
 
