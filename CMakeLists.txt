@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
+
+# must come before project(): after it the cache already holds an empty value, and it was never set at all,
+# so 1.2.0 builds only loaded on the build Mac's macOS (minos 26.0). 8 Dec 2026.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
+
 project(AutoChainPro VERSION 1.2.0)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
