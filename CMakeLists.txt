@@ -9,6 +9,8 @@ endif()
 
 project(AutoChainPro VERSION 1.2.0)
 
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")   # 8 Dec 2026: self-contained Windows build, no VC++ redist needed
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOCHAINPRO_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" ON)
 
