@@ -100,6 +100,14 @@ float AutoChainProAudioProcessor::releaseShape (int shape, float x)
     }
 }
 
+float AutoChainProAudioProcessor::attackSpanSeconds (int shape, float attackMs)
+{
+    // 1.2.0 used the knob value as is (6 ms by default): a 6 ms dip on a 45 Hz sub is a fraction of one cycle and
+    // thumps. A few ms more (raised cosine) takes it below Kickstart 2's splatter, and the lookahead starts it
+    // earlier so the duck is still fully down when the kick lands. Hard keeps a shorter one (punchier).
+    return (attackMs + (shape == hard ? 2.0f : 4.0f)) / 1000.0f;
+}
+
 std::vector<juce::Point<float>> AutoChainProAudioProcessor::defaultDrawPoints()
 {
     return { { 0.0f, 1.0f }, { 0.03f, 0.0f }, { 0.08f, 0.0f }, { 0.4f, 0.7f }, { 1.0f, 1.0f } };
@@ -168,8 +176,9 @@ float AutoChainProAudioProcessor::envLengthSeconds() const
 {
     const double step = stepSeconds();
     const double rel  = juce::jmax (0.005, step * pRelease->load() / 100.0);
-    if ((int) pShape->load() == draw && proUnlocked.load()) return (float) rel;
-    return (float) (pAttack->load() / 1000.0 + pHold->load() / 1000.0 + rel);
+    const int shape = (int) pShape->load();
+    if (shape == draw && proUnlocked.load()) return (float) rel;
+    return (float) (attackSpanSeconds (shape, pAttack->load()) + pHold->load() / 1000.0 + rel);
 }
 
 void AutoChainProAudioProcessor::commitCapture()
@@ -267,7 +276,7 @@ float AutoChainProAudioProcessor::envelopeAt (double t, double stepSec, int shap
         return v;
     }
 
-    const double a = pAttack->load() / 1000.0;
+    const double a = attackSpanSeconds (shape, pAttack->load());
     const double h = pHold->load() / 1000.0;
     if (t < a)
     {
@@ -287,8 +296,13 @@ void AutoChainProAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) juce::jmax (1, samplesPerBlock), chans };
 
     kickLP.coefficients = juce::dsp::IIR::Coefficients<float>::makeLowPass (sampleRate, 150.0f);
-    kickLP.reset();
-    envFast = peakTrack = hitPeak = valley = 0.0f; armed = true; lockout = 0; silentSamples = (int) (2 * sr) + 1;
+    envHist.assign ((size_t) juce::jmax (8, (int) (0.048 * sampleRate)), 0.0f);
+    wideHist.assign (envHist.size(), 0.0f);
+    binLen = juce::jmax (1, (int) std::round (0.001 * sampleRate));
+    for (int age = 0; age < refBins; ++age) refDecay[(size_t) age] = std::exp (-(float) juce::jmax (0, age - 5) / kRefDecayMs);
+    peakTrack = 0.0f; silentSamples = (int) (2 * sr) + 1;
+    resetDetector();
+    expectPpq = -1.0; expectSample = -1; wasPlaying = false; lastCallMs = 0.0;
 
     lookahead = (int) std::round (lookaheadSec * sampleRate);
     setLatencySamples (lookahead);
@@ -321,6 +335,26 @@ void AutoChainProAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     scopeCount = 0; scopeLevel = scopeAmount = 0.0f; scopeHit = false;
 }
 
+void AutoChainProAudioProcessor::resetDetector()
+{
+    kickLP.reset();
+    envFast = 0.0f; lockout = 0; candAge = -1; hitPeak = 0.0f; sinceHit = 1 << 30; rearmed = true;
+    std::fill (envHist.begin(), envHist.end(), 0.0f); std::fill (wideHist.begin(), wideHist.end(), 0.0f);
+    envHistPos = 0; envWide = 0.0f;
+    binPeak.fill (0.0f); binPos = 0; binCount = 0; binAcc = 0.0f; riseRef = 0.0f;
+}
+
+// Hosts call this on transport start / locate (Logic: AU Reset) and when a suspended track wakes up.
+void AutoChainProAudioProcessor::reset()
+{
+    resetDetector();
+    delayBuf.clear(); delayPos = 0;
+    std::fill (scDelay.begin(), scDelay.end(), 0.0f); scDelayPos = 0;
+    pendingHit = -1; capBin = -1;
+    tSince = 1.0e9; startAmount = 0.0f; lastAtten = 0.0f; amt = 0.0f;
+    splitLP.reset(); splitHP.reset(); lowCut.reset();
+}
+
 bool AutoChainProAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto& out = layouts.getMainOutputChannelSet();
@@ -344,7 +378,8 @@ void AutoChainProAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     // Sidechain (may be absent or disabled: then KICK mode never ducks)
     juce::AudioBuffer<float> sc;
-    if (getBusCount (true) > 1 && getBus (true, 1) != nullptr && getBus (true, 1)->isEnabled())
+    if (getBusCount (true) > 1 && getBus (true, 1) != nullptr && getBus (true, 1)->isEnabled()
+        && buffer.getNumChannels() >= getTotalNumInputChannels())     // a host short of channels: no sidechain, no crash
         sc = getBusBuffer (buffer, true, 1);
     int scCh = sc.getNumChannels();
 
@@ -384,12 +419,14 @@ void AutoChainProAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     // Transport
     double bpm = 120.0, ppqStart = -1.0;
+    juce::int64 sampleStart = -1;
     bool playing = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
-            if (auto b = pos->getBpm())         bpm = *b;
-            if (auto p = pos->getPpqPosition()) ppqStart = *p;
+            if (auto b = pos->getBpm())          bpm = *b;
+            if (auto p = pos->getPpqPosition())  ppqStart = *p;
+            if (auto t = pos->getTimeInSamples()) sampleStart = *t;
             playing = pos->getIsPlaying();
         }
     if (wrapperType == wrapperType_Standalone)
@@ -401,20 +438,42 @@ void AutoChainProAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     bpm = juce::jlimit (20.0, 400.0, bpm);
     lastBpm.store (bpm);
 
+    // Discontinuity = the sidechain we saw last isn't what comes next: transport started, located or looped, or
+    // the host stopped calling us for a while (Logic / Cubase / Live can suspend a silent track's plug-ins).
+    // Start the kick detector fresh, so the first kick after it is judged on its own (the stale state from
+    // before the jump made the first drop kick late or missed it).
+    {
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        const double tol = 0.02 * bpm / 60.0;                  // 20 ms, in beats
+        bool jump = playing && ! wasPlaying;
+        if (playing && wasPlaying && ppqStart >= 0.0 && expectPpq >= 0.0 && std::abs (ppqStart - expectPpq) > tol) jump = true;
+        if (playing && wasPlaying && ppqStart < 0.0 && sampleStart >= 0 && expectSample >= 0
+            && std::abs ((double) (sampleStart - expectSample)) > 0.02 * sr) jump = true;
+        if (! isNonRealtime() && lastCallMs > 0.0 && nowMs - lastCallMs > 250.0 + 1000.0 * n / sr) jump = true;
+        if (jump) resetDetector();
+        lastCallMs = nowMs; wasPlaying = playing;
+        expectPpq    = ppqStart >= 0.0 ? ppqStart + n * bpm / (60.0 * sr) : -1.0;
+        expectSample = sampleStart >= 0 ? sampleStart + n : -1;
+    }
+
     const double beatsPerSample = bpm / (60.0 * sr);
     const double laBeats  = lookahead * beatsPerSample;   // host delays everyone else by our latency
     const double rateBeat = rateInBeats ((int) pRate->load());
     const double stepSec  = (trig == tempo ? rateBeat : 1.0) * 60.0 / bpm;
     const double relSec   = juce::jmax (0.005, stepSec * pRelease->load() / 100.0);
-    const double envLen   = shape == draw ? relSec : pAttack->load() / 1000.0 + pHold->load() / 1000.0 + relSec;
+    const double envLen   = shape == draw ? relSec : attackSpanSeconds (shape, pAttack->load()) + pHold->load() / 1000.0 + relSec;
 
-    const double atkSec    = shape == draw ? 0.0 : pAttack->load() / 1000.0;
+    const double atkSec    = shape == draw ? 0.0 : attackSpanSeconds (shape, pAttack->load());
     const int    hitDelay  = juce::jmax (0, lookahead - (int) std::round (atkSec * sr)); // start the attack early
     const double atkBeats  = atkSec / 60.0 * bpm;
     const float atk = std::exp (-1.0f / (0.0005f * (float) sr));
     const float rls = std::exp (-1.0f / (0.03f * (float) sr));
-    const float pkd = std::exp (-1.0f / (2.0f * (float) sr));
-    const int lockoutLen = (int) (0.04 * sr);
+    const float pkd = std::exp (-1.0f / (kPeakDecaySec * (float) sr));
+    const int lockoutLen = (int) (0.025 * sr);
+    const int rearmMax   = (int) (kRearmMs * 0.001 * sr);
+    const int candWindow = (int) (0.06 * sr);
+    const int wideBackMax = (int) (0.01 * sr);
+    const float wideRls = std::exp (-1.0f / (0.01f * (float) sr));
 
     for (int i = 0; i < n; ++i)
     {
@@ -431,22 +490,54 @@ void AutoChainProAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             peakTrack = juce::jmax (envFast, peakTrack * pkd);
             silentSamples = std::abs (x) > 1.0e-4f ? 0 : silentSamples + 1;
 
-            const float level = juce::jmax (absThresh, peakTrack * relThresh);
-            if (lockout > 0) --lockout;
-            // Onset detection: after a hit, re-arm once the kick has fallen 4 dB from its own peak;
-            // then a new hit needs to clear the trigger level AND jump 6 dB above the lowest point
-            // since re-arming. So a kick landing in the previous kick's tail still counts, and a
-            // decaying tail never retriggers itself.
-            if (! armed)
+            const int H = (int) envHist.size();
+            const float ax = std::abs (x);
+            envWide = ax > envWide ? ax : envWide * wideRls;              // full band: finds the kick's click
+            wideHist[(size_t) envHistPos] = envWide;
+            envHist[(size_t) envHistPos] = envFast;
+            envHistPos = envHistPos + 1 < H ? envHistPos + 1 : 0;
+            binAcc = juce::jmax (binAcc, envFast);
+            if (++binCount >= binLen)
             {
-                hitPeak = juce::jmax (hitPeak, envFast);
-                if (lockout == 0 && envFast < 0.6f * hitPeak) { armed = true; valley = envFast; }
+                binPeak[(size_t) binPos] = binAcc; binPos = (binPos + 1) % refBins; binAcc = 0.0f; binCount = 0;
+                float m = 0.0f;                                   // loudest point 4..20 ms ago, less its fall since
+                for (int age = 5; age <= kRefAgeMs; ++age)
+                    m = juce::jmax (m, binPeak[(size_t) ((binPos - age + refBins) % refBins)] * refDecay[(size_t) age]);
+                riseRef = m;
             }
-            else
+
+            // A kick: the low end jumps 3 dB above anything in the last 4-20 ms (a tail, a riser, a held sub doesn't),
+            // then clears the SENSITIVITY level within 60 ms.
+            const float level   = juce::jmax (absThresh, peakTrack * relThresh);
+            const float confirm = juce::jmax (absThresh, level * kConfirmFactor);
+            if (lockout > 0) --lockout;
+            // Re-arm once the last kick's low end has fallen back a little, or after 90 ms whatever it does
+            // (a long pitch-dropping kick swells as it falls into the low-pass and must not count twice).
+            if (sinceHit < (1 << 30)) ++sinceHit;
+            hitPeak = juce::jmax (hitPeak, envFast);
+            if (! rearmed && (envFast < kRearmFall * hitPeak || sinceHit > rearmMax)) rearmed = true;
+            if (candAge < 0)
             {
-                valley = juce::jmin (valley, envFast);
-                if (lockout == 0 && envFast > level && envFast > 2.0f * valley)
-                { if (pendingHit < 0) pendingHit = hitDelay; armed = false; lockout = lockoutLen; hitPeak = envFast; }
+                // Not yet re-armed: only a much bigger jump (a new kick over a riser / held sub) counts.
+                if (lockout == 0 && envFast > confirm * 0.25f && envFast > (rearmed ? kRiseFactor : kRiseFactorUnarmed) * riseRef) { candAge = 0; candRef = riseRef; }
+            }
+            else if (++candAge > candWindow) candAge = -1;
+
+            if (candAge >= 0 && envFast > confirm && envFast > kRiseFactor * candRef)
+            {
+                // Onset = where the low end was last still at its level from before the kick.
+                const float floorLvl = juce::jmax (candRef * 1.2f, confirm * 0.15f);
+                auto at = [&] (const std::vector<float>& h, int b) { return h[(size_t) ((envHistPos - 1 - b + 2 * H) % H)]; };
+                int back = 1;
+                while (back < H - 1 && at (envHist, back) > floorLvl) ++back;
+                // The kick's click usually starts a few ms before its low end: follow the full-band level back
+                // (at most 10 ms) to where it was still a tenth of what it is at the low end's onset.
+                const float wideFloor = 0.1f * at (wideHist, back);
+                for (int extra = 0; extra < wideBackMax && back < H - 1 && at (wideHist, back + 1) > wideFloor; ++extra) ++back;
+                if (pendingHit < 0) pendingHit = juce::jmax (0, hitDelay - back);
+                lockout = lockoutLen; candAge = -1;
+                hitPeak = envFast; sinceHit = 0; rearmed = false;
+                kickHits.store (kickHits.load() + 1);
             }
             if (pendingHit >= 0 && pendingHit-- == 0) hit = true;
         }

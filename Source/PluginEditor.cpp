@@ -333,11 +333,11 @@ float CurveView::displayGain (float x) const
     if (isDraw()) return ACP::gainAt (proc.getDrawPoints(), x);
 
     const int shape = (int) proc.apvts.getRawParameterValue ("shape")->load();
-    const float a = proc.apvts.getRawParameterValue ("attack")->load() / 1000.0f;
+    const float a = ACP::attackSpanSeconds (shape, proc.apvts.getRawParameterValue ("attack")->load());
     const float h = proc.apvts.getRawParameterValue ("hold")->load() / 1000.0f;
     const float r = juce::jmax (0.005f, proc.stepSeconds() * proc.apvts.getRawParameterValue ("release")->load() / 100.0f);
     const float t = x * (a + h + r);
-    if (t < a) return 1.0f - 0.5f * (1.0f - std::cos (t / a * juce::MathConstants<float>::pi));
+    if (t < a) return 1.0f - 0.5f * (1.0f - std::cos (t / a * juce::MathConstants<float>::pi));   // a = attack span (knob + lead-in)
     if (t < a + h) return 0.0f;
     return 1.0f - ACP::releaseShape (shape, (t - a - h) / r);
 }
